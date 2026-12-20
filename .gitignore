@@ -1,0 +1,5 @@
+/target
+/dist
+/ystv.log
+/config.json
+*.WebView2/
