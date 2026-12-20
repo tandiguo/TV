@@ -1,0 +1,25 @@
+#pragma code_page(65001)
+1 ICON "app.ico"
+1 VERSIONINFO
+FILEVERSION 1,0,0,28
+PRODUCTVERSION 1,0,0,28
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "FileDescription", "TV"
+      VALUE "FileVersion", "1.0.0.28"
+      VALUE "InternalName", "TV"
+      VALUE "OriginalFilename", "TV.exe"
+      VALUE "ProductName", "TV"
+      VALUE "ProductVersion", "1.0.0.28"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END
