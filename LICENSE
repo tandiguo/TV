@@ -1,21 +1,33 @@
-MIT License
+TV —— 源码可见，仅供学习研究，禁止商用
+=====================================
 
-Copyright (c) 2026 tandiguo
+Copyright (c) 2026 tandiguo. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+一、授权范围
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. 允许：阅读本仓库源码、学习其中的技术实现、自行编译并在个人设备上自用、
+   提交 Issue / Pull Request 参与技术讨论。
+2. 禁止：任何形式的商业使用，包括但不限于销售、出租、随硬件或软件产品分发、
+   应用商店上架、企业内部生产环境部署、以本项目承接外包或用于商业演示。
+3. 禁止：二次分发（含修改后分发）、去除本声明后转贴、将本项目整体或部分
+   作为自己的作品发布。
+4. 如需上述范围之外的授权，本仓库不予提供。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+二、本项目的性质
+
+1. 本项目是一个本地显示外壳，不包含、不存储、不转存、不分发任何音视频内容；
+   运行时所有请求由使用者本机直接发往原始网站，内容与版权归原网站及权利人所有。
+2. 本项目与所访问的网站及其运营方无任何隶属、合作或授权关系，未获其背书；
+   项目及文档中出现的名称、商标仅用于指明兼容的公开网页地址，归各自权利人所有。
+3. 本项目不绕过登录、付费、会员、地区限制、广告拦截等任何机制，
+   也不修改远端服务端行为，仅调整本地页面的显示样式。
+
+三、免责
+
+本软件按“现状”提供，不附带任何明示或默示担保。使用者应自行确认其使用行为
+符合所访问网站的服务条款及所在地法律法规；因使用本软件产生的一切后果与责任
+由使用者自行承担，作者不承担任何责任。
+
+四、权利通知
+
+若权利人认为本仓库内容存在不妥，请通过仓库 Issue 联系，作者将立即修改或删除相关内容。
