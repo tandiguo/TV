@@ -1,5 +1,22 @@
-/target
-/dist
-/ystv.log
-/config.json
-*.WebView2/
+# Rust
+target/
+Cargo.lock.bak
+
+# 运行产物
+*.log
+config.json
+TV.exe.WebView2/
+TV.exe
+
+# Android
+android/build/
+android/res/mipmap-*/
+android/res/drawable/banner.png
+*.apk
+*.idsig
+*.jks
+*.keystore
+
+# 系统
+Thumbs.db
+.DS_Store
