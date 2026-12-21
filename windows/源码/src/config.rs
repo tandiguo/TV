@@ -37,8 +37,12 @@ pub struct Config {
     pub side_ver: u32,
     /// 抽屉上次停在哪个页签：0 = 频道，1 = 收藏
     pub side_tab: u8,
-    /// 用户上次选的清晰度档位（蓝光/超清/高清），换台后自动补回去；空 = 跟站点默认
+    /// 用户上次选的清晰度档位（蓝光/超清/高清）；空 = 跟站点默认
     pub quality: String,
+    /// 换台后是否自动把清晰度切回「上次选的档位」。
+    /// 默认 **false**：站点换台给什么档位就播什么，因为自动补档会再换一次流，
+    /// 画面上就是「换台好了 → 又黑一下 → 才正常播」。想要这个行为自己改成 true。
+    pub restore_quality: bool,
     pub groups: Vec<Group>,
 }
 
@@ -57,6 +61,7 @@ impl Default for Config {
             side_ver: 3,
             side_tab: 0,
             quality: String::new(),
+            restore_quality: false,
             groups: default_groups(),
         }
     }

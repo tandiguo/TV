@@ -42,6 +42,9 @@ pub struct PlayerState {
     pub pip: bool,
     /// 临时诊断串（全屏时视频的尺寸/填充方式），变化时才写日志
     pub dbg: String,
+    /// 网页里 video 的真实分辨率（0 表示还没拿到画面），启动遮罩据此撤掉
+    pub vid_w: i32,
+    pub vid_h: i32,
 }
 
 impl Default for PlayerState {
@@ -57,6 +60,8 @@ impl Default for PlayerState {
             quality: String::new(),
             pip: false,
             dbg: String::new(),
+            vid_w: 0,
+            vid_h: 0,
         }
     }
 }
@@ -80,6 +85,8 @@ pub struct Shared {
     pub quality_pick: AtomicBool,
     /// 后台 JS 回调想弹一条提示气泡（主循环取走再画到 OSD 上）
     pub notice: Mutex<Option<String>>,
+    /// 刚落下的清晰度目标（档位头, 全名）：主循环据此等"站点真的切完"再换按钮文字
+    pub quality_target: Mutex<Option<(String, String)>>,
 }
 
 impl Shared {
@@ -95,6 +102,7 @@ impl Shared {
             playing: AtomicBool::new(false),
             quality_pick: AtomicBool::new(false),
             notice: Mutex::new(None),
+            quality_target: Mutex::new(None),
         }
     }
 }

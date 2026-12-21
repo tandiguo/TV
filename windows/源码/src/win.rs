@@ -84,7 +84,11 @@ unsafe extern "system" fn wheel_proc(code: i32, wparam: usize, lparam: isize) ->
             let in_side = point_in_side(p);
             if wparam == 0x020A {
                 let bar = HOOK_BAR.load(std::sync::atomic::Ordering::Relaxed);
-                if cursor_in(bar, p) || in_side {
+                let video = HOOK_VIDEO.load(std::sync::atomic::Ordering::Relaxed);
+                // 滚轮压在画面任何地方都算调音量（以前只认控制条，光标在画面上滚
+                // 全靠网页里的 JS 上报，网页一换流/重载就收不到了，表现为"滚轮没反应、
+                // 音量条不弹"）。抽屉上滚仍然走翻列表，由主循环按坐标分开处理。
+                if cursor_in(bar, p) || in_side || cursor_in(video, p) {
                     let delta = ((*info).mouseData >> 16) as i16;
                     HOOK_STEPS.fetch_add(
                         if delta > 0 { 1 } else { -1 },
@@ -627,6 +631,25 @@ pub fn show(hwnd: isize, visible: bool) {
         ShowWindow(
             h(hwnd),
             if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+        );
+    }
+}
+
+/// 把已经显示的浮层提到同组窗口的最上面（不动位置、不激活、不改大小）。
+/// 启动遮罩铺满整个客户区，必须显式把控制条/提示条再提上来。
+pub fn raise(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            h(hwnd),
+            std::ptr::null_mut(), // HWND_TOP
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }

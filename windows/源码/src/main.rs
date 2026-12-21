@@ -11,6 +11,7 @@ mod bar;
 mod bridge;
 mod canvas;
 mod config;
+mod cover;
 mod icons;
 mod osd;
 mod sidebar;
@@ -20,6 +21,7 @@ mod win;
 use bar::Bar;
 use bridge::{Cmd, PlayerState, Shared};
 use config::Config;
+use cover::Cover;
 use osd::Osd;
 use sidebar::{SideAct, Sidebar};
 use std::sync::atomic::Ordering;
@@ -197,6 +199,8 @@ struct App {
     site_list: Vec<String>,
     /// 上次给视频窗口设 region 时用的 (宽,高)，窗口尺寸没变就不重复设
     rgn_key: (i32, i32),
+    /// 遮罩窗口自己的圆角 region 缓存键（尺寸+全屏态），和视频窗口各记各的
+    cover_rgn_key: (i32, i32),
     /// 上次给 WebView2 子窗口设过的 (宽,高)，没变就不再做跨进程 set_bounds
     web_bounds: (u32, u32),
     /// 当前在站点频道清单里的下标（切台/上下换台时维护，用来做即时提示）
@@ -219,6 +223,46 @@ struct App {
     side_idle: Instant,
     /// 上次切全屏的时刻：400ms 内的重复触发当连点吞掉
     fs_at: Instant,
+    /// 启动遮罩（盖住网页原始页面，出图后撤掉）
+    #[allow(dead_code)]
+    cover_win: Window,
+    cover_hwnd: isize,
+    cover: Cover,
+    /// 遮罩上一帧重绘的时刻（转环每 ~110ms 才重画一次）
+    cover_tick: Instant,
+    /// 遮罩是不是因为"卡住缓冲"才拉起来的（决定恢复时的文案）
+    cover_stall: bool,
+    /// 提示气泡重绘节拍（带转圈时每 ~90ms 重画一次）
+    /// 清晰度切换等待：按钮要等站点真的切完才换字
+    quality_wait: Option<QualityWait>,
+    /// 卡顿救场：上次确认在播的时刻
+    stall_last_ok: Instant,
+    /// 已经执行到第几级救场（0 = 正常）
+    stall_stage: u8,
+    /// 最近几次卡顿的时刻（90 秒内卡两次就建议降清晰度）
+    stall_marks: Vec<Instant>,
+    /// 这一轮卡顿里是否已经提示过"降低清晰度"
+    stall_hinted: bool,
+    /// 网页报「暂停」是从什么时候开始的：启动/换流时会短暂报 paused，
+    /// 要连着停住一会儿才认为是"真的暂停"，否则气泡会闪一下「暂停中」
+    paused_since: Option<Instant>,
+    /// 常挂气泡和真实状态对不上是从什么时候开始的：连着 1.2 秒都对不上才改，
+    /// 否则刚点完按钮那一拍就被"迟到的旧状态"顶掉，气泡一闪就没
+    sticky_conflict_since: Option<Instant>,
+    /// 上一次记日志的暂停/静音值（状态有变化才写一行，方便事后核对时间线）
+    log_paused: bool,
+    log_muted: bool,
+}
+
+/// 一次清晰度切换的等待状态
+struct QualityWait {
+    t0: Instant,
+    /// 目标档位头（"蓝光 1080P" → "蓝光"）：按钮等站点分辨率真的变了再换字
+    head: String,
+    /// 目标档位全名（气泡文案用）
+    full: String,
+    /// 已经提示过"切换较慢"
+    hinted: bool,
 }
 
 /// 一次换台的等待状态
@@ -376,6 +420,10 @@ impl App {
             .present(self.osd_hwnd, self.osd_pos.0, self.osd_pos.1);
         win::show(self.osd_hwnd, true);
         self.osd_painting = true;
+        // 遮罩（启动/缓存中）会把整块画面盖住，提示条必须压在它上面
+        if self.cover.visible {
+            win::raise(self.osd_hwnd);
+        }
     }
 
     fn paint(&mut self) {
@@ -439,10 +487,104 @@ impl App {
             win::show(self.side_hwnd, false);
             self.side_painting = false;
         }
+
+        // 启动遮罩要跟着窗口走：拖动、缩放、全屏都要盖住新的客户区
+        if self.cover.visible {
+            self.paint_cover();
+        }
     }
 
     fn state(&self) -> PlayerState {
         self.shared.state.lock().unwrap().clone()
+    }
+
+    /// 重新盖住网页（启动、换源重载网页时）
+    fn show_cover(&mut self, why: &str) {
+        // 把"出图了"的判据清零：换源重载后得等新页面重新报一次视频分辨率，
+        // 否则上一台留下的 vid_w 还在，遮罩刚盖上去就被判成"已出图"立刻撤掉。
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.vid_w = 0;
+            st.vid_h = 0;
+        }
+        self.shared.rs.store(0, Ordering::Relaxed);
+        self.shared.playing.store(false, Ordering::Relaxed);
+        self.cover.show();
+        self.cover_stall = false;
+        self.finish_cover_show(why);
+    }
+
+    /// 卡住时拉起「缓存中…」遮罩：画面其实已经冻住了，盖一层黑底
+    /// 比让人盯着定格画面对劲，也顺带告诉人"系统在救"。
+    fn show_cover_stall(&mut self) {
+        self.cover.show_as(crate::cover::CoverKind::Buffering);
+        self.cover_stall = true;
+        self.finish_cover_show("卡顿缓冲");
+    }
+
+    /// 换台 / 切清晰度：画面中间转同一圈金环，环下面写一句进度文案。
+    /// 不铺黑底，画质切换时画面还在放，只是多了一圈"在办"的提示。
+    fn show_cover_switch(&mut self, text: &str) {
+        self.cover.show_switch(text);
+        self.cover_stall = false;
+        self.finish_cover_show(text);
+    }
+
+    fn finish_cover_show(&mut self, why: &str) {
+        self.cover_tick = Instant::now() - Duration::from_millis(500);
+        self.paint_cover();
+        logln(&format!("启动遮罩: 显示（{why}）hwnd={}", self.cover_hwnd));
+    }
+
+    fn hide_cover(&mut self, why: &str) {
+        self.cover.hide();
+        self.cover_stall = false;
+        win::show(self.cover_hwnd, false);
+        // 遮罩一撤，控制条重新提到最上（遮罩显示期间它被压在下面）
+        win::raise(self.bar_hwnd);
+        if self.osd_painting {
+            win::raise(self.osd_hwnd);
+        }
+        logln(&format!(
+            "启动遮罩: 撤除（{}，总耗时 {}ms）",
+            why,
+            self.cover.elapsed().as_millis()
+        ));
+    }
+
+    /// 把遮罩画成「黑底 + 金色转环 + 加载中」，铺满整个客户区
+    fn paint_cover(&mut self) {
+        let pos = self
+            .video
+            .outer_position()
+            .unwrap_or(PhysicalPosition::new(0, 0));
+        let size = self.video.inner_size();
+        let scale = self.video.scale_factor() as f32;
+        let w = (size.width as i32).max(2);
+        let h = (size.height as i32).max(2);
+        if self.cover.canvas.w != w || self.cover.canvas.h != h {
+            self.cover.canvas.resize(w, h);
+        }
+        self.cover.paint(scale);
+        win::place(self.cover_hwnd, pos.x, pos.y, w, h);
+        // 遮罩是独立的分层窗口，自己不裁四角就是直角 —— 首次启动那一整块黑底
+        // 会在圆角的主窗口上顶出四个尖角。这里跟主窗口用同一套半径、同一个开关。
+        let fs = self.shared.state.lock().unwrap().fullscreen;
+        let s = scale.max(1.0);
+        let rr = if fs { 0 } else { ((24.0 * s) as i32).max(8) };
+        let key = if fs { (-1, -1) } else { (w, h) };
+        if self.cover_rgn_key != key {
+            win::round_window(self.cover_hwnd, rr);
+            self.cover_rgn_key = key;
+        }
+        self.cover
+            .canvas
+            .present(self.cover_hwnd, pos.x, pos.y);
+        win::show(self.cover_hwnd, true);
+        // 控制条必须浮在遮罩上面，否则启动那几秒连按钮都看不见
+        if !self.bar_hidden {
+            win::raise(self.bar_hwnd);
+        }
     }
 
     /// 画面下方飘一句提示，并且当场就画出来（不等下一拍）。
@@ -457,8 +599,13 @@ impl App {
     /// 站点的换流本身要 0.6~2 秒，之前提示固定 1.2 秒就没了，画面还在黑着，
     /// 看着就像"点了没反应"。
     fn start_switch_hint(&mut self, text: &str, target: &str) {
-        self.osd.toast_hold(text, 8000);
+        // 换台分两句：点下去先「正在换台 X」，出图后改成「已经换台 X」再挂 3 秒。
+        // 中间那圈金环只转不写字（和启动时同一圈），字全交给底部气泡。
+        // 在这里先挂成"很久"，出图/超时由 tick_switch 换文案或撤掉，
+        // 免得站点换流 1~3 秒期间气泡自己先消失。
+        self.osd.toast_hold(text, 15_000);
         self.paint_osd();
+        self.show_cover_switch(text);
         self.switch_wait = Some(SwitchWait {
             t0: Instant::now(),
             target: target.to_string(),
@@ -470,11 +617,11 @@ impl App {
 
     /// 每拍检查换台是否已经出图
     fn tick_switch(&mut self) {
+        let rs = self.shared.rs.load(Ordering::Relaxed);
+        let playing = self.shared.playing.load(Ordering::Relaxed);
         let Some(w) = self.switch_wait.as_mut() else {
             return;
         };
-        let rs = self.shared.rs.load(Ordering::Relaxed);
-        let playing = self.shared.playing.load(Ordering::Relaxed);
         if rs < 2 {
             w.emptied = true;
         }
@@ -485,33 +632,52 @@ impl App {
         let done = playing && (w.emptied || el > Duration::from_millis(2500));
         let slow = !w.hinted && el > Duration::from_millis(3000);
         let give_up = el > Duration::from_millis(9000);
+        let ms = el.as_millis();
+        let name = w.target.clone();
+        let text = w.text.clone();
+        if slow {
+            w.hinted = true;
+        }
         if done || give_up {
-            let ms = el.as_millis();
-            let name = w.target.clone();
-            let text = w.text.clone();
             self.switch_wait = None;
+            self.hide_cover(if done { "换台出图" } else { "换台超时" });
             if done {
                 // 出图之后提示别急着撤：把同一句改成「已切到 …」再挂两秒多，
                 // 用户抬眼就能确认切成功了（原来出图即撤，眨眼就没了）
                 logln(&format!("换台出图「{name}」: {ms}ms"));
-                let tail = if text.contains("正在切换到") {
-                    text.replace("正在切换到", "已切换到")
+                let tail = if text.contains("正在换台") {
+                    text.replace("正在换台", "已经换台")
                 } else {
-                    text.clone()
+                    text.replace("正在切换到", "已经换台 ")
                 };
-                self.osd.toast_hold(&tail, 2400);
+                self.osd.toast_hold(&tail, 3200);
                 self.paint_osd();
-                self.apply_saved_quality();
+                // 换台后**不**自动改清晰度：站点给哪档就播哪档。
+                // 之前一出图就调 quality_set() 把档位补回上次选的（比如超清），
+                // 站点随即再 emptied + loadstart 换一次流 —— 用户看到的就是
+                // 「换台好了 → 又黑一下 → 才正常播」。按钮文字本来就会按
+                // 600ms 状态上报里的真实分辨率自动校正，不需要这一手。
+                if self.cfg.restore_quality {
+                    self.apply_saved_quality();
+                } else {
+                    let now = self.state().quality;
+                    if !now.is_empty() && !self.cfg.quality.is_empty() && now != self.cfg.quality {
+                        logln(&format!(
+                            "换台后保持站点档位「{now}」（不自动切回 {}）",
+                            self.cfg.quality
+                        ));
+                    }
+                }
             } else {
                 logln(&format!("换台等待超时「{name}」: {ms}ms"));
-                if self.osd.visible() {
-                    self.osd.toast_hold("换台较慢，已放弃等待", 2400);
-                    self.paint_osd();
-                }
+                self.osd.toast_hold("换台较慢，已放弃等待", 2600);
+                self.paint_osd();
             }
         } else if slow {
-            w.hinted = true;
-            self.toast("换流较慢，仍在加载…");
+            // 慢的时候不另起气泡，直接把底部那句改一下（遮罩上不写字）
+            self.osd
+                .toast_hold(&format!("正在换台 {name}（有点慢）"), 15_000);
+            self.paint_osd();
         }
     }
 
@@ -644,12 +810,24 @@ impl App {
         }
 
         // 换台提示跟真实播放状态走；点过清晰度就把新档位记下来
-        self.tick_switch();
         // 后台 JS 回调排进来的气泡（比如清晰度切到哪一档）
         let notice = self.shared.notice.lock().unwrap().take();
         if let Some(msg) = notice {
-            self.toast(&msg);
+            if msg.starts_with("正在切换") {
+                // 「正在切换清晰度 蓝光 1080P」这种：挂在底部气泡里，一直留到切完
+                self.osd.toast_hold(&msg, 15_000);
+                self.paint_osd();
+            } else {
+                // 站点播控条没找到之类：这次根本不会开始切，中间的圈要收掉
+                if msg.contains("没找到") && self.quality_wait.is_none() {
+                    self.hide_cover("清晰度未能开始");
+                }
+                self.toast(&msg);
+            }
         }
+        self.tick_quality();
+        self.tick_switch();
+        self.tick_sticky();
         if self.shared.quality_pick.swap(false, Ordering::Relaxed) {
             let q = self.state().quality;
             if !q.is_empty() && q != self.cfg.quality {
@@ -657,6 +835,219 @@ impl App {
                 self.cfg.save();
                 logln(&format!("记住清晰度: {q}"));
             }
+        }
+    }
+
+    /// 清晰度切换：等站点真的把码流换完（页面报上来的分辨率变了）才改按钮文字，
+    /// 并且气泡先「正在切换到 X」、切完「已切换到 X」再挂几秒。
+    fn tick_quality(&mut self) {
+        // JS 回调刚落下的目标档位
+        let target = self.shared.quality_target.lock().unwrap().take();
+        if let Some((head, full)) = target {
+            logln(&format!("清晰度: 等待站点切到「{full}」"));
+            self.quality_wait = Some(QualityWait {
+                t0: Instant::now(),
+                head,
+                full,
+                hinted: false,
+            });
+        }
+        let Some(qw) = self.quality_wait.as_ref() else {
+            return;
+        };
+        let (head, full, el, hinted) = (qw.head.clone(), qw.full.clone(), qw.t0.elapsed(), qw.hinted);
+        let now_q = self.state().quality;
+        // 档位名一到就撤遮罩太早：站点这时刚 resize/seeking，readyState 还只有 1，
+        // 撤了之后还要等 seeked/loadeddata 才真有画面，看着就是"撤完黑一下"。
+        // 要求 readyState>=3（够一帧数据）且在播，才认为真的出图。
+        let rs = self.shared.rs.load(Ordering::Relaxed);
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        let done = !now_q.is_empty() && now_q == head && rs >= 3 && playing;
+        let slow = !hinted && el > Duration::from_millis(4000);
+        let give_up = el > Duration::from_millis(10000);
+        if done || give_up {
+            self.quality_wait = None;
+            self.hide_cover(if done { "清晰度已切换" } else { "清晰度超时" });
+            if done {
+                self.shared.state.lock().unwrap().quality = head.clone();
+                self.shared.quality_pick.store(true, Ordering::Relaxed);
+                self.osd.toast_hold(&format!("已经切换清晰度 {full}"), 3200);
+                logln(&format!("清晰度已切换「{full}」: {}ms", el.as_millis()));
+            } else {
+                self.osd
+                    .toast_hold(&format!("切换清晰度失败（当前 {}）", now_q), 3600);
+                logln(&format!("清晰度切换超时「{full}」: {}ms", el.as_millis()));
+            }
+            self.paint_osd();
+        } else if slow {
+            if let Some(w) = self.quality_wait.as_mut() {
+                w.hinted = true;
+            }
+            // 「码流有点慢」也只改底部那句，中间那圈继续单纯地转
+            self.osd
+                .toast_hold(&format!("正在切换清晰度 {full}（码流有点慢）"), 15_000);
+            self.paint_osd();
+        }
+    }
+
+    /// 常挂气泡：「暂停中」「静音中」跟着真实状态走。
+    /// 状态一变就立刻纠正，状态没变就一直挂着；音量胶囊刚弹出来时先让它活完自己那几秒。
+    fn tick_sticky(&mut self) {
+        // 换台/清晰度这种正在进行的动作提示优先
+        if self.switch_wait.is_some() || self.quality_wait.is_some() || self.cover.visible {
+            return;
+        }
+        // 音量胶囊刚弹出来，等它自然消失再考虑常挂提示
+        if let Some(t) = self.osd.shown_at {
+            if t.elapsed() < Duration::from_millis(3000) {
+                return;
+            }
+        }
+        let st = self.state();
+        // 状态变化写一行日志（核对气泡时间线用）
+        if st.paused != self.log_paused || st.muted != self.log_muted {
+            self.log_paused = st.paused;
+            self.log_muted = st.muted;
+            logln(&format!(
+                "播放状态: 暂停={} 静音={}",
+                st.paused, st.muted
+            ));
+        }
+        // 启动/换流时页面会短暂报 paused，连着停住 0.7 秒才算"真的暂停"
+        if !st.paused {
+            self.paused_since = None;
+        } else if self.paused_since.is_none() {
+            self.paused_since = Some(Instant::now());
+        }
+        let steady_pause = self
+            .paused_since
+            .map(|t| t.elapsed() >= Duration::from_millis(700))
+            .unwrap_or(false);
+        let want = if steady_pause && st.paused {
+            Some("暂停中".to_string())
+        } else if st.muted {
+            Some("静音中".to_string())
+        } else {
+            None
+        };
+        let cur = if self.osd.sticky {
+            self.osd.toast.clone()
+        } else {
+            None
+        };
+        if want == cur {
+            self.sticky_conflict_since = None;
+            return;
+        }
+        // 不一致先记着，连续 1.2 秒都还矛盾才真正改气泡：
+        // 否则刚点完按钮，下一拍赶上网页还没回报的旧状态，气泡就闪一下被撤掉
+        match self.sticky_conflict_since {
+            None => self.sticky_conflict_since = Some(Instant::now()),
+            Some(t) if t.elapsed() >= Duration::from_millis(1200) => {
+                self.sticky_conflict_since = None;
+                match want {
+                    Some(t) => {
+                        self.osd.hold(&t);
+                        self.paint_osd();
+                    }
+                    None => {
+                        self.osd.hide();
+                        self.paint_osd();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 卡顿救场：画面冻住就依次 ①弹「缓存中…」遮罩 ②重开当前台
+    /// ③跳到缓冲末尾 ④重载网页；短时间内反复卡就提示降清晰度。
+    fn tick_stall(&mut self) {
+        let st = self.state();
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        let rs = self.shared.rs.load(Ordering::Relaxed);
+        // 暂停、换台、画中画、最小化、启动遮罩期间都不算卡顿
+        let exempt = st.paused
+            || st.pip
+            || self.minimized
+            || self.switch_wait.is_some()
+            || (self.cover.visible && !self.cover_stall)
+            || self.quality_wait.is_some();
+        if exempt {
+            if self.stall_stage > 0 {
+                self.stall_stage = 0;
+            }
+            self.stall_last_ok = Instant::now();
+            return;
+        }
+        if playing && rs >= 2 {
+            // 画面在走：收掉救场状态，遮罩如果是卡顿拉起来的就撤掉
+            if self.stall_stage > 0 {
+                let ms = self.stall_last_ok.elapsed().as_millis();
+                self.stall_stage = 0;
+                logln(&format!("卡顿恢复: 共 {}ms", ms));
+                if self.cover_stall {
+                    self.hide_cover("缓冲完成");
+                    self.osd.toast_hold("缓冲完成，继续播放", 2600);
+                    self.paint_osd();
+                }
+            }
+            self.stall_last_ok = Instant::now();
+            return;
+        }
+        let el = self.stall_last_ok.elapsed();
+        // 刚起播/换流时 readyState 还是 0，不算卡
+        if rs == 0 && el < Duration::from_millis(6000) {
+            return;
+        }
+        if el >= Duration::from_millis(2500) && self.stall_stage == 0 {
+            self.stall_stage = 1;
+            self.stall_marks.push(Instant::now());
+            // 只记最近 90 秒内的卡顿次数
+            self.stall_marks
+                .retain(|t| t.elapsed() <= Duration::from_secs(90));
+            logln(&format!(
+                "卡顿: 画面冻住 {}ms，显示「缓存中…」（90 秒内第 {} 次）",
+                el.as_millis(),
+                self.stall_marks.len()
+            ));
+            self.show_cover_stall();
+            // 反复卡：多半是清晰度太高、带宽不够
+            let q = self.state().quality;
+            let high = q == "蓝光" || q == "超清" || q.is_empty();
+            if self.stall_marks.len() >= 2 && !self.stall_hinted && high {
+                self.stall_hinted = true;
+                self.osd
+                    .toast_hold("网络偏慢，建议点「清晰度」降低一档", 5000);
+                self.paint_osd();
+                logln("卡顿建议: 提示降低清晰度");
+            }
+        } else if el >= Duration::from_millis(6000) && self.stall_stage == 1 {
+            self.stall_stage = 2;
+            // 重开当前台（走站点自己的点台，等于让它重新拉流）
+            let pos = self.current_pos();
+            let list = self.site_list.clone();
+            let raw = self.state().site_channel;
+            let idx = site_idx(&list, &raw).or(pos);
+            match idx {
+                Some(i) => {
+                    logln(&format!("卡顿救场: 重开当前台 #{i}"));
+                    let js = web::click_channel_js(i);
+                    web::eval_cb(&self.web, &js, |r| logln(&format!("卡顿重开台: {r}")));
+                }
+                None => logln("卡顿救场: 不知道当前是第几台，跳过重开"),
+            }
+        } else if el >= Duration::from_millis(12000) && self.stall_stage == 2 {
+            self.stall_stage = 3;
+            logln("卡顿救场: 跳到已缓冲末尾");
+            web::eval_cb(&self.web, web::SEEK_LIVE, |r| {
+                logln(&format!("卡顿追帧: {r}"))
+            });
+        } else if el >= Duration::from_millis(20000) && self.stall_stage == 3 {
+            self.stall_stage = 4;
+            logln("卡顿救场: 重载网页");
+            web::eval(&self.web, "location.reload()");
+            self.show_cover("卡死重载");
         }
     }
 
@@ -875,7 +1266,14 @@ impl App {
                     st.paused = !st.paused;
                     st.paused
                 };
-                self.toast(if paused { "已暂停" } else { "继续播放" });
+                // 暂停：气泡常挂「暂停中」，一直挂着（状态一改主循环立刻纠偏）；
+                // 播放：只提示几秒「播放中」就自己消失。
+                if paused {
+                    self.osd.hold("暂停中");
+                } else {
+                    self.osd.toast_hold("播放中", 3200);
+                }
+                self.paint_osd();
                 web::eval_cb(&self.web, web::PLAY_PAUSE, |r| logln(&format!("播放切换: {r}")));
             }
             Cmd::Mute => {
@@ -884,7 +1282,13 @@ impl App {
                     st.muted = !st.muted;
                     st.muted
                 };
-                self.toast(if muted { "已静音" } else { "已取消静音" });
+                // 静音：常挂「静音中」；取消静音：提示几秒「已取消静音」
+                if muted {
+                    self.osd.hold("静音中");
+                } else {
+                    self.osd.toast_hold("已取消静音", 3200);
+                }
+                self.paint_osd();
                 web::eval_cb(&self.web, web::MUTE, |r| logln(&format!("静音切换: {r}")));
             }
             Cmd::Prev => self.goto_neighbor(-1),
@@ -906,7 +1310,7 @@ impl App {
                     Some(i) => {
                         self.site_cur = Some(i);
                         let raw = list.get(i).cloned().unwrap_or_default();
-                        self.start_switch_hint(&format!("正在切换到 {name}"), &raw);
+                        self.start_switch_hint(&format!("正在换台 {name}"), &raw);
                         let js = web::click_channel_js(i);
                         let t0 = Instant::now();
                         web::eval_cb(&self.web, &js, move |r| {
@@ -930,6 +1334,11 @@ impl App {
             }
             Cmd::Quality => {
                 logln("清晰度：切下一档");
+                // 点上就在画面中间转起和启动时同一圈金环，按钮上的档位先不动：
+                // 等站点真的把码流换完（页面回上来的 videoHeight 变了）再改字。
+                self.osd.toast_hold("正在切换清晰度…", 15_000);
+                self.paint_osd();
+                self.show_cover_switch("正在切换清晰度…");
                 let shared = self.shared.clone();
                 web::eval_cb(&self.web, web::QUALITY_NEXT, move |r| {
                     // 回传是 JSON，字符串带引号，先剥掉
@@ -943,11 +1352,12 @@ impl App {
                         // 按钮上只放档位头（"蓝光 1080P" → "蓝光"），气泡里给全名
                         let head = name.split_whitespace().next().unwrap_or(name);
                         if !head.is_empty() {
-                            let mut st = shared.state.lock().unwrap();
-                            st.quality = head.to_string();
-                            drop(st);
-                            shared.quality_pick.store(true, Ordering::Relaxed);
-                            msg = format!("清晰度：{}", quality_full(name));
+                            shared
+                                .quality_target
+                                .lock()
+                                .unwrap()
+                                .replace((head.to_string(), quality_full(name)));
+                            msg = format!("正在切换清晰度 {}", quality_full(name));
                         }
                     }
                     *shared.notice.lock().unwrap() = Some(msg);
@@ -958,11 +1368,14 @@ impl App {
                 web::eval(&self.web, "location.reload()");
                 self.bar.status = "正在重新加载网页（换源）".into();
                 logln("换源：重新加载网页");
+                // 重载会把网页原始排版重新画一遍，遮罩立刻盖回去
+                self.show_cover("换源重载");
             }
             Cmd::Home => {
                 let u = serde_json::to_string(&self.cfg.url).unwrap_or_default();
                 web::eval(&self.web, &format!("location.href={u}"));
                 self.bar.status = "返回央视频首页".into();
+                self.show_cover("返回首页");
             }
             Cmd::Pip => {
                 // 以页面真实状态为准（不再用本地翻转量）：页面里已经有画中画元素 = 这次是退出
@@ -1097,7 +1510,7 @@ impl App {
             Some(i) => {
                 self.site_cur = Some(i);
                 let raw = list.get(i).cloned().unwrap_or_default();
-                self.start_switch_hint(&format!("正在切换到 {name}"), &raw);
+                self.start_switch_hint(&format!("正在换台 {name}"), &raw);
                 let label = name.to_string();
                 let js = web::click_channel_js(i);
                 let t0 = Instant::now();
@@ -1201,6 +1614,27 @@ fn main() {
         }
     }
 
+    // 启动遮罩窗口：必须在建 WebView2 之前就立起来并盖住客户区。
+    // 网页在注入脚本生效之前会先按站点自己的排版画一遍（顶部导航 + 右侧频道栏 +
+    // 底部节目单），不盖的话启动那几秒看到的就是"央视频网页"，不像个电视软件。
+    let cover_win = WindowBuilder::new()
+        .with_title("TV")
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("创建启动遮罩窗口失败");
+    let cover_hwnd = hwnd_of(&cover_win);
+    win::make_bar_window(cover_hwnd);
+    win::kill_border(cover_hwnd);
+    win::set_owner(cover_hwnd, video_hwnd);
+    // 只负责盖画面：点击/滚轮照样落到网页上，不抢焦点
+    win::make_click_through(cover_hwnd);
+    logln(&format!(
+        "启动分段: 启动遮罩就绪 {}ms",
+        t_app.elapsed().as_millis()
+    ));
+
     let ipc_shared = shared.clone();
     let ipc_pending = pending.clone();
     let init_js = web::init_js();
@@ -1233,6 +1667,15 @@ fn main() {
                 if t == "vol" {
                     let d = v.get("dir").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
                     ipc_shared.vol_steps.fetch_add(d, Ordering::Relaxed);
+                }
+                if t == "ev" {
+                    // 视频事件时间线（换台/切清晰度后「黑一下」就是靠这几行对时间的）
+                    crate::logln(&format!(
+                        "视频事件: {} rs={} t={}ms",
+                        v.get("m").and_then(|x| x.as_str()).unwrap_or("-"),
+                        v.get("rs").and_then(|x| x.as_i64()).unwrap_or(-1),
+                        v.get("ms").and_then(|x| x.as_i64()).unwrap_or(0),
+                    ));
                 }
                 if t == "diag" {
                     crate::logln(&format!(
@@ -1290,6 +1733,9 @@ fn main() {
                     // 站点自己的画中画状态（用户点小窗的「返回标签页」或 × 关掉，
                     // 这里会立刻变 false，主循环据此把主窗口恢复出来继续播）
                     st.pip = v.get("pip").and_then(|x| x.as_bool()).unwrap_or(false);
+                    // 画面真出图了没有（videoWidth>0）：启动遮罩靠它撤掉
+                    st.vid_w = v.get("vidw").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                    st.vid_h = v.get("vidh").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
                     if let Some(d) = v.get("dbg").and_then(|x| x.as_str()) {
                         if !d.is_empty() && d != st.dbg {
                             logln(&format!("视频盒: {d}"));
@@ -1391,6 +1837,7 @@ fn main() {
         idle_since: Instant::now(),
         site_list: Vec::new(),
         rgn_key: (0, 0),
+        cover_rgn_key: (0, 0),
         web_bounds: (0, 0),
         site_cur: None,
         switch_wait: None,
@@ -1402,12 +1849,28 @@ fn main() {
         minimized: false,
         side_idle: Instant::now(),
         fs_at: Instant::now() - Duration::from_secs(10),
+        cover_win,
+        cover_hwnd,
+        cover: Cover::new(),
+        cover_tick: Instant::now(),
+        cover_stall: false,
+        quality_wait: None,
+        stall_last_ok: Instant::now(),
+        stall_stage: 0,
+        stall_marks: Vec::new(),
+        stall_hinted: false,
+        paused_since: None,
+        sticky_conflict_since: None,
+        log_paused: false,
+        log_muted: false,
     };
 
     app.side.tab = cfg.side_tab.min(1);
     app.relayout();
     app.paint();
     win::show(app.bar_hwnd, true);
+    // 遮罩最后显示：这样它在 z 序里本来就排在控制条下面，再 raise 一次控制条做兜底
+    app.show_cover("启动");
     logln(&format!(
         "启动分段: 窗口+内核+首帧完成 {}ms",
         t_app.elapsed().as_millis()
@@ -1587,6 +2050,34 @@ fn main() {
         // 控制条自动隐藏 / 音量浮层到期 / 抽屉交互
         app.tick_chrome();
         app.tick_side();
+        // 卡顿救场（只在遮罩不是"卡顿态"时自己判断，见函数内部）
+        app.tick_stall();
+
+        // 启动遮罩：等网页真的出图（videoWidth>0 且在播）再撤，20 秒兜底；
+        // 期间每 ~60ms 重画一次转环（≈16fps），圈圈转起来才看得出在动。
+        // 「换台/清晰度」那种透明底转环不自己撤，等 switch_wait / quality_wait 决定。
+        if app.cover.visible {
+            let switching = app.cover.kind == crate::cover::CoverKind::Switching;
+            if !switching && !app.cover_stall {
+                let st = app.state();
+                let playing = app.shared.playing.load(Ordering::Relaxed);
+                let ready = st.vid_w > 0
+                    && st.vid_h > 0
+                    && playing
+                    && app.cover.elapsed() > Duration::from_millis(800);
+                if ready {
+                    app.hide_cover("出图");
+                    app.dirty = true;
+                } else if app.cover.elapsed() > Duration::from_secs(20) {
+                    app.hide_cover("超时兜底");
+                    app.dirty = true;
+                }
+            }
+            if app.cover.visible && app.cover_tick.elapsed() >= Duration::from_millis(60) {
+                app.cover_tick = Instant::now();
+                app.paint_cover();
+            }
+        }
 
         // 画中画被用户从小窗自己的「返回标签页」/ × 关掉时，页面状态会变成 pip=false，
         // 这里把主窗口恢复出来并接着播（顶多滞后 600ms，跟着页面上报节拍走）

@@ -194,13 +194,19 @@ pub fn init_js() -> String {
       var rr=v.getBoundingClientRect();
       dbg='cOf='+cs.objectFit+' iOf='+(v.style.objectFit||'-')+' box='+Math.round(rr.left)+','+Math.round(rr.top)+' '+Math.round(rr.width)+'x'+Math.round(rr.height)+' clip='+v.clientWidth+'x'+v.clientHeight+' ar='+(v.videoWidth||0)+'x'+(v.videoHeight||0)+' cls='+(document.documentElement.classList.contains('ystv-fs')?'1':'0');
     }}catch(e){{}}
-    post({{t:'state',paused:!!v.paused,muted:!!(v.muted||v.volume===0),vol:v.volume||0,title:document.title||'',ch:cur_ch(),q:cur_q(),rs:v.readyState||0,ended:!!v.ended,pip:!!document.pictureInPictureElement,dbg:dbg}});
+    post({{t:'state',paused:!!v.paused,muted:!!(v.muted||v.volume===0),vol:v.volume||0,title:document.title||'',ch:cur_ch(),q:cur_q(),rs:v.readyState||0,ended:!!v.ended,pip:!!document.pictureInPictureElement,vidw:v.videoWidth||0,vidh:v.videoHeight||0,dbg:dbg}});
   }}
   setInterval(function(){{
     var v=document.querySelector('video');
     if(v && !v.__ystvHooked){{
       v.__ystvHooked=true;
       ['play','pause','volumechange','loadedmetadata','emptied'].forEach(function(e){{v.addEventListener(e,rep)}});
+      // 换流时间线：换台后"黑一下"到底是哪一段，看这几行就清楚了
+      ['emptied','loadstart','waiting','stalled','loadeddata','canplay','playing','seeking','seeked','resize'].forEach(function(e){{
+        v.addEventListener(e,function(){{
+          try{{ post({{t:'ev',m:e,rs:v.readyState||0,ms:Math.round(performance.now())}}); }}catch(x){{}}
+        }});
+      }});
     }}
     fsWatch(v);
     rep();
@@ -402,6 +408,22 @@ pub const QUALITY_PROBE: &str = r#"(function(){
 
 
 pub const MUTE: &str = "(function(){try{var v=document.querySelector('video');if(!v)return'novideo';v.muted=!v.muted;if(!v.muted)v.volume=1;return v.muted?'mute':'unmute'}catch(e){return'err'}})()";
+
+/// 卡住时跳到已缓冲末尾（直播追帧用得着）：比硬重载快得多，
+/// 又能把"缓冲区里那点卡住的码流"丢掉，画面立刻继续走。
+pub const SEEK_LIVE: &str = r#"(function(){
+  try{
+    var v=document.querySelector('video');
+    if(!v) return 'novideo';
+    var b=v.buffered;
+    if(!b||!b.length) return 'nobuf';
+    var end=b.end(b.length-1);
+    if(!(end>0)) return 'nobuf';
+    try{ v.currentTime=Math.max(0,end-0.25); }catch(e){ return 'seekerr'; }
+    if(v.paused){ try{ v.play(); }catch(e){} }
+    return 'ok:'+Math.round(end*10)/10;
+  }catch(e){ return 'err'; }
+})()"#;
 
 pub const PIP: &str = "(function(){try{var v=document.querySelector('video');if(!v)return'novideo';if(document.pictureInPictureElement){document.exitPictureInPicture();return'exit'}v.requestPictureInPicture().catch(function(){});return'enter'}catch(e){return'err'}})()";
 

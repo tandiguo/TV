@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 const W: f32 = 520.0;
 const H: f32 = 66.0;
 /// 音量胶囊停留时长：动作完成后还要「看得到」几秒，太快看不见
-const HOLD_MS: u64 = 2600;
-/// 普通提示（播放/静音/清晰度）停留时长
-const TOAST_MS: u64 = 2600;
+const HOLD_MS: u64 = 3000;
+/// 普通提示（播放/静音/清晰度）停留时长：动作完成后过几秒才消失
+const TOAST_MS: u64 = 3200;
 const TOAST_W: f32 = 520.0;
 
 pub struct Osd {
@@ -23,6 +23,10 @@ pub struct Osd {
     pub muted: bool,
     /// 非空时显示一句提示（换台/清晰度），优先于音量条
     pub toast: Option<String>,
+    /// 常挂提示：「暂停中」「静音中」这种要一直显示到状态改变的
+    pub sticky: bool,
+    /// 音量胶囊最后一次弹出的时刻（常挂提示要等它先活完自己的几秒）
+    pub shown_at: Option<Instant>,
 }
 
 impl Osd {
@@ -38,6 +42,8 @@ impl Osd {
             value: 1.0,
             muted: false,
             toast: None,
+            sticky: false,
+            shown_at: None,
         }
     }
 
@@ -63,9 +69,11 @@ impl Osd {
             self.canvas.resize(w, h);
         }
         self.toast = None;
+        self.sticky = false;
         self.value = value.clamp(0.0, 1.0);
         self.muted = muted;
         self.until = Some(Instant::now() + Duration::from_millis(HOLD_MS));
+        self.shown_at = Some(Instant::now());
     }
 
     /// 弹一句提示（换台、清晰度这类"点完马上要有反应"的反馈）。
@@ -79,6 +87,18 @@ impl Osd {
     /// 同上，但自己定停留时长：换台这种要等站点换流的，
     /// 让它一直挂着、等画面真出图再由主循环撤掉。
     pub fn toast_hold(&mut self, s: &str, ms: u64) {
+        self.sticky = false;
+        self.set_toast(s, ms);
+    }
+
+    /// 常挂提示：一直显示到状态改变为止（暂停中 / 静音中）。
+    pub fn hold(&mut self, s: &str) {
+        // 时长期设成很长，靠主循环发现状态变了再撤
+        self.set_toast(s, 6 * 3600 * 1000);
+        self.sticky = true;
+    }
+
+    fn set_toast(&mut self, s: &str, ms: u64) {
         let w = (TOAST_W * self.scale) as i32;
         let h = (H * self.scale) as i32;
         if self.canvas.w != w || self.canvas.h != h {
@@ -95,6 +115,7 @@ impl Osd {
     pub fn hide(&mut self) {
         self.until = None;
         self.toast = None;
+        self.sticky = false;
     }
 
     pub fn paint(&mut self) {
@@ -185,7 +206,7 @@ impl Osd {
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         self.canvas.clear();
         let font = (15.0 * self.scale).round() as i32;
-        // 胶囊按文字宽度做，画布保持固定宽度、居中摆放（省掉每次重设窗口）
+        // 气泡里只放字：转圈统一交给画面中间那圈「和启动时一样」的金环（见 cover.rs）
         let (tw, _th) = self.canvas.text_size(&text, font, false);
         let box_w = (tw + self.px(46.0)).min(cw - self.px(10.0));
         // 高度、圆角、底色、描边全部对齐底部控制条那套玻璃，
@@ -205,12 +226,7 @@ impl Osd {
         );
         self.canvas
             .stroke_round_rect(rect.shrink(0.5), radius, 1.0, crate::bar::GOLD, 0.40);
-        self.canvas.text_center(
-            rect,
-            &text,
-            font,
-            Col::new(255, 244, 222),
-            false,
-        );
+        self.canvas
+            .text_center(rect, &text, font, Col::new(255, 244, 222), false);
     }
 }
